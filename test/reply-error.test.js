@@ -7,6 +7,8 @@ const statusCodes = require('node:http').STATUS_CODES
 const split = require('split2')
 const fs = require('node:fs')
 const path = require('node:path')
+const zlib = require('node:zlib')
+const { Readable } = require('node:stream')
 
 const codes = Object.keys(statusCodes)
 codes.forEach(code => {
@@ -878,13 +880,19 @@ test('should catch error when setting invalid header on async onSend hook', asyn
   await app.inject({ method: 'GET', path: '/' })
 })
 
-// The fallback error handler must not try to write a new response once the
-// current one has started transmitting: that would raise an uncaught
-// ERR_HTTP_HEADERS_SENT and terminate the process. It aborts the response.
-test('fallback error handler aborts the response when headers were already sent', async (t) => {
-  t.plan(2)
+// Once a response has started transmitting, no error handler (this scope's
+// nor an outer plugin's) can write a brand-new response. The in-flight
+// response is finished on the error path instead of raising an uncaught
+// ERR_HTTP_HEADERS_SENT, and the server keeps running.
+test('error after headers sent finalizes the in-flight response and skips error handlers', async (t) => {
+  t.plan(4)
 
   const app = Fastify()
+  let outerErrorHandlerCalls = 0
+  app.setErrorHandler(function (error, request, reply) {
+    outerErrorHandlerCalls++
+    reply.send(error)
+  })
   app.addHook('onSend', async (request, reply) => {
     if (reply.raw.headersSent === false) {
       reply.raw.writeHead(200, { 'content-type': 'text/plain' })
@@ -898,16 +906,16 @@ test('fallback error handler aborts the response when headers were already sent'
   t.after(() => app.close())
 
   const base = `http://127.0.0.1:${app.server.address().port}`
-  await t.assert.rejects(async () => {
-    const res = await fetch(`${base}/`)
-    await res.text()
-  })
+  const res = await fetch(`${base}/`)
+  t.assert.strictEqual(res.status, 200)
+  t.assert.strictEqual(await res.text(), 'partial')
+  t.assert.strictEqual(outerErrorHandlerCalls, 0)
 
   // The server must not have crashed.
-  t.assert.strictEqual(app.server.listening, true)
+  t.assert.strictEqual(app.server.listening, true, 'server stays alive')
 })
 
-test('fallback error handler aborts the response when writeHead throws ERR_HTTP_HEADERS_SENT', async (t) => {
+test('a late writeHead ERR_HTTP_HEADERS_SENT is logged and finalized instead of thrown', async (t) => {
   t.plan(2)
 
   const app = Fastify()
@@ -929,4 +937,165 @@ test('fallback error handler aborts the response when writeHead throws ERR_HTTP_
 
   // The server must not have crashed.
   t.assert.strictEqual(app.server.listening, true)
+})
+
+// Regression suite for SSE-style responses: headers are flushed and the
+// stream is still open when an error happens. The reply must distinguish
+// "started" from "ended", never write twice, run onResponse once and keep the
+// connection usable for the next keep-alive request.
+test('reply.started and reply.sent distinguish an open in-flight response from an ended one', async (t) => {
+  t.plan(3)
+
+  const app = Fastify()
+  app.get('/sse', (request, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream' })
+    t.assert.strictEqual(reply.started, true)
+    t.assert.strictEqual(reply.sent, false)
+    reply.raw.end()
+    t.assert.strictEqual(reply.sent, true)
+  })
+
+  await app.inject({ method: 'GET', url: '/sse' })
+})
+
+test('a second send on an open started reply closes it once and never writes twice', async (t) => {
+  t.plan(4)
+
+  const app = Fastify()
+  let endCalls = 0
+  app.get('/sse', (request, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream' })
+    reply.raw.write('data: 1\n\n')
+    const originalEnd = reply.raw.end.bind(reply.raw)
+    reply.raw.end = (...args) => {
+      endCalls++
+      return originalEnd(...args)
+    }
+    reply.send(new Error('first failure'))
+    reply.send(new Error('second failure'))
+  })
+
+  const res = await app.inject({ method: 'GET', url: '/sse' })
+  t.assert.strictEqual(res.statusCode, 200)
+  t.assert.strictEqual(res.payload, 'data: 1\n\n')
+  t.assert.strictEqual(endCalls, 1)
+  t.assert.strictEqual(app.server.listening, true)
+})
+
+test('onResponse runs exactly once when an in-flight response is finalized on error', async (t) => {
+  t.plan(1)
+
+  const app = Fastify()
+  let onResponseCalls = 0
+  app.addHook('onResponse', (request, reply, done) => {
+    onResponseCalls++
+    done()
+  })
+  app.get('/sse', (request, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream' })
+    reply.raw.write('data: 1\n\n')
+    reply.send(new Error('mid-flight'))
+  })
+
+  await app.inject({ method: 'GET', url: '/sse' })
+  t.assert.strictEqual(onResponseCalls, 1)
+})
+
+test('finalizing an in-flight SSE response keeps the keep-alive connection reusable', async (t) => {
+  t.plan(2)
+
+  const app = Fastify()
+  app.get('/sse', (request, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream' })
+    reply.raw.write('data: 1\n\n')
+    reply.send(new Error('mid-flight'))
+  })
+  app.get('/after', async () => 'after')
+
+  await app.listen({ port: 0 })
+  t.after(() => app.close())
+
+  const buffer = await new Promise((resolve, reject) => {
+    const socket = net.connect(app.server.address().port, '127.0.0.1')
+    let data = ''
+    socket.setEncoding('utf8')
+    socket.on('connect', () => {
+      socket.write('GET /sse HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n')
+      socket.write('GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+    })
+    socket.on('data', chunk => { data += chunk })
+    socket.on('end', () => resolve(data))
+    socket.on('error', reject)
+  })
+
+  t.assert.ok(buffer.includes('data: 1'))
+  t.assert.ok(buffer.includes('after'))
+})
+
+test('an unread request body tears the socket down instead of poisoning keep-alive', async (t) => {
+  t.plan(1)
+
+  const app = Fastify()
+  app.post('/upload', (request, reply) => {
+    reply.raw.writeHead(200, { 'content-type': 'text/plain' })
+    reply.raw.write('partial')
+    // Fail while the declared request body is still unread on the socket.
+    reply.send(new Error('mid-flight'))
+  })
+
+  await app.listen({ port: 0 })
+  t.after(() => app.close())
+
+  const closed = await new Promise((resolve) => {
+    const socket = net.connect(app.server.address().port, '127.0.0.1')
+    socket.on('connect', () => {
+      socket.write(
+        'POST /upload HTTP/1.1\r\n' +
+        'Host: localhost\r\n' +
+        'Content-Type: application/octet-stream\r\n' +
+        'Content-Length: 1048576\r\n' +
+        'Connection: keep-alive\r\n\r\n'
+      )
+    })
+    // Hold the body back: the server only received the headers, so
+    // req.complete stays false when the reply is finalized.
+    socket.on('close', () => resolve(true))
+    socket.on('error', () => resolve(true))
+  })
+
+  t.assert.strictEqual(closed, true)
+})
+
+test('an onSend compression transform is ended so it can flush instead of being truncated', async (t) => {
+  t.plan(3)
+
+  const app = Fastify()
+  let socketDestroyed = false
+  app.get('/data', (request, reply) => {
+    reply.header('content-encoding', 'gzip')
+    reply.send(Readable.from(['a', 'b']))
+  })
+  app.addHook('onSend', (request, reply, payload, done) => {
+    const gzip = zlib.createGzip()
+    payload.pipe(gzip)
+    done(null, gzip)
+    // A logical failure after headers are out but while the transform is
+    // still flushing: finalize must end gzip (allowing the trailer) rather
+    // than abruptly destroying the socket.
+    setImmediate(() => {
+      socketDestroyed = reply.raw.destroyed
+      reply.send(new Error('mid-flight compression'))
+    })
+  })
+
+  await app.listen({ port: 0 })
+  t.after(() => app.close())
+
+  const res = await fetch(`http://127.0.0.1:${app.server.address().port}/data`)
+  t.assert.strictEqual(res.status, 200)
+  // The transform is ended (not the raw socket truncated) while headers were
+  // already transmitted.
+  t.assert.strictEqual(socketDestroyed, false)
+  t.assert.strictEqual(app.server.listening, true)
+  await res.body.catch(() => {})
 })

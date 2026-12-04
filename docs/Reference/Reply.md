@@ -6,6 +6,7 @@
   - [Properties](#properties)
     - [.statusCode](#statuscode)
     - [.sent](#sent)
+    - [.started](#started)
     - [.request](#request)
     - [.log](#log)
     - [.raw](#raw)
@@ -96,6 +97,8 @@ since the request was received by Fastify.
   buffer, JSON, stream, or an Error object.
 - `.sent` - A boolean value that you can use if you need to know if `send` has
   already been called.
+- `.started` - A boolean value that tells if the response has started
+  transmitting, even if it is still open (for example an SSE stream).
 - `.hijack()` - interrupt the normal request lifecycle.
 - `.raw` - The
   [`http.ServerResponse`](https://nodejs.org/dist/latest-v20.x/docs/api/http.html#http_class_http_serverresponse)
@@ -143,6 +146,17 @@ it is possible to call `reply.hijack()` to indicate that the automatic
 invocation of `reply.send()` once the handler promise resolve should be skipped.
 By calling `reply.hijack()`, an application claims full responsibility for the
 low-level request and response. Moreover, hooks will not be invoked.
+
+##### .started
+<a id="started"></a>
+
+`.started` is `true` once the response has started transmitting: its headers
+were flushed, a stream payload began writing, or `reply.hijack()` was used.
+Unlike `.sent`, which only becomes `true` once the response has ended,
+`.started` stays `true` while an in-flight response (for example an SSE stream)
+is still open. A started reply can no longer accept a brand-new response, so
+calling `reply.send()` again will only log and, when needed, close the
+in-flight response instead of raising `ERR_HTTP_HEADERS_SENT`.
 
 ##### .request
 <a id="request"></a>

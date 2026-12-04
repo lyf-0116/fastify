@@ -34,8 +34,8 @@ const doGet = async function (url) {
 }
 
 test('Once called, Reply should return an object with methods', t => {
-  t.plan(16)
-  const response = { res: 'res', getHeader: () => undefined }
+  t.plan(19)
+  const response = { res: 'res', writableEnded: false, headersSent: false, getHeader: () => undefined }
   const context = {
     config: { onSend: [] },
     schema: {},
@@ -47,6 +47,9 @@ test('Once called, Reply should return an object with methods', t => {
   t.assert.strictEqual(typeof reply, 'object')
   t.assert.strictEqual(typeof reply[kReplyIsError], 'boolean')
   t.assert.strictEqual(typeof reply[kReplyErrorHandlerCalled], 'boolean')
+  t.assert.strictEqual(typeof reply.started, 'boolean')
+  t.assert.strictEqual(reply.started, false)
+  t.assert.strictEqual(reply.sent, false)
   t.assert.strictEqual(typeof reply.send, 'function')
   t.assert.strictEqual(typeof reply.code, 'function')
   t.assert.strictEqual(typeof reply.mediaType, 'undefined')

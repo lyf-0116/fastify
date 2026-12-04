@@ -31,6 +31,7 @@ const getHandler: RouteHandlerMethod = function (_request, reply) {
   expect(reply.elapsedTime).type.toBe<number>()
   expect(reply.statusCode).type.toBe<number>()
   expect(reply.sent).type.toBe<boolean>()
+  expect(reply.started).type.toBe<boolean>()
   expect(reply.writeEarlyHints).type.toBe<
     (hints: Record<string, string | string[]>, callback?: (() => void) | undefined) => void
   >()
