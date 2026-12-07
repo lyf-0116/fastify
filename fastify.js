@@ -34,7 +34,8 @@ const {
   kGenReqId,
   kErrorHandlerAlreadySet,
   kHandlerTimeout,
-  kLogController
+  kLogController,
+  kRouteRecords
 } = require('./lib/symbols.js')
 
 const { createServer } = require('./lib/server')
@@ -202,6 +203,7 @@ function fastify (serverOptions) {
     [kGenReqId]: genReqId,
     // routing method
     routing: httpHandler,
+    [kRouteRecords]: () => router.getRouteRecords(),
     // routes shorthand methods
     delete: function _delete (url, options, handler) {
       return router.prepareRoute.call(this, { method: 'DELETE', url, options, handler })
